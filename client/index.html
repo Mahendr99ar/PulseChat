@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>PulseChat — Demo Client</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --dim: #8b949e;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --red: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+  }
+  header .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--red);
+  }
+  header .dot.connected { background: var(--green); }
+  #setup {
+    padding: 16px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border);
+  }
+  input, button {
+    font-family: inherit;
+    font-size: 13px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 10px;
+    border-radius: 4px;
+  }
+  button {
+    cursor: pointer;
+    background: var(--accent);
+    color: #0d1117;
+    border: none;
+    font-weight: 600;
+  }
+  button:hover { opacity: 0.85; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .msg { margin-bottom: 4px; }
+  .msg .meta { color: var(--dim); font-size: 11px; }
+  .msg.mine .body { color: var(--accent); }
+  .msg.system { color: var(--dim); font-style: italic; }
+  .msg.error { color: var(--red); }
+  #compose {
+    display: flex;
+    gap: 8px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+  }
+  #compose input { flex: 1; }
+</style>
+</head>
+<body>
+
+<header>
+  <span class="dot" id="status-dot"></span>
+  <span id="status-text">disconnected</span>
+  <span id="instance-info" style="color: var(--dim); margin-left: auto;"></span>
+</header>
+
+<div id="setup">
+  <input id="server-url" placeholder="http://localhost:8000" value="http://localhost:8000" style="width: 220px;">
+  <input id="username" placeholder="username">
+  <input id="password" placeholder="password" type="password">
+  <button id="btn-signup">Sign up</button>
+  <button id="btn-login">Log in</button>
+  <input id="room-id" placeholder="room id (after creating one)" style="width: 280px;">
+  <button id="btn-create-room">Create room "general"</button>
+  <button id="btn-connect" disabled>Connect WebSocket</button>
+</div>
+
+<div id="log"></div>
+
+<div id="compose">
+  <input id="msg-input" placeholder="type a message and hit enter..." disabled>
+  <button id="btn-send" disabled>Send</button>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = null, userId = null, username = null, ws = null, currentRoom = null;
+
+function log(text, cls = '') {
+  const el = document.createElement('div');
+  el.className = `msg ${cls}`;
+  el.innerHTML = text;
+  $('log').appendChild(el);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+function setStatus(connected, text) {
+  $('status-dot').className = 'dot' + (connected ? ' connected' : '');
+  $('status-text').textContent = text;
+}
+
+async function apiCall(path, body) {
+  const base = $('server-url').value.replace(/\/$/, '');
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+  return data;
+}
+
+$('btn-signup').onclick = async () => {
+  try {
+    const data = await apiCall('/auth/signup', {
+      username: $('username').value,
+      password: $('password').value,
+    });
+    token = data.access_token; userId = data.user_id; username = data.username;
+    log(`<span class="meta">signed up + logged in as ${username} (${userId})</span>`, 'system');
+    $('btn-connect').disabled = false;
+  } catch (e) { log(`signup failed: ${e.message}`, 'error'); }
+};
+
+$('btn-login').onclick = async () => {
+  try {
+    const data = await apiCall('/auth/login', {
+      username: $('username').value,
+      password: $('password').value,
+    });
+    token = data.access_token; userId = data.user_id; username = data.username;
+    log(`<span class="meta">logged in as ${username} (${userId})</span>`, 'system');
+    $('btn-connect').disabled = false;
+  } catch (e) { log(`login failed: ${e.message}`, 'error'); }
+};
+
+$('btn-create-room').onclick = async () => {
+  try {
+    const data = await apiCall('/rooms', { name: 'general', member_user_ids: [], is_direct_message: false });
+    $('room-id').value = data.id;
+    log(`<span class="meta">created room "${data.name}" -> id=${data.id} (share this id with the other tab/user)</span>`, 'system');
+  } catch (e) { log(`create room failed: ${e.message}`, 'error'); }
+};
+
+$('btn-connect').onclick = () => {
+  const base = $('server-url').value.replace(/^http/, 'ws').replace(/\/$/, '');
+  ws = new WebSocket(`${base}/ws?token=${encodeURIComponent(token)}`);
+
+  ws.onopen = () => {
+    setStatus(true, `connected as ${username}`);
+    $('msg-input').disabled = false;
+    $('btn-send').disabled = false;
+    const roomId = $('room-id').value.trim();
+    if (roomId) {
+      currentRoom = roomId;
+      ws.send(JSON.stringify({ type: 'join_room', room_id: roomId }));
+      log(`<span class="meta">joined room ${roomId}</span>`, 'system');
+    }
+  };
+
+  ws.onclose = (e) => setStatus(false, `disconnected (code ${e.code})`);
+  ws.onerror = () => log('websocket error', 'error');
+
+  ws.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    if (data.type === 'new_message') {
+      const m = data.message;
+      const mine = m.sender_id === userId;
+      log(`<span class="meta">[seq ${m.seq}] ${m.sender_id.slice(0,8)}:</span> <span class="body">${escapeHtml(m.body)}</span>`, mine ? 'mine' : '');
+    } else if (data.type === 'message_ack') {
+      log(`<span class="meta">✓ ack: "${data.message.body}" persisted as seq ${data.message.seq}</span>`, 'mine');
+    } else if (data.type === 'presence_update') {
+      log(`<span class="meta">${data.user_id.slice(0,8)} is now ${data.status}</span>`, 'system');
+    } else if (data.type === 'typing_update') {
+      log(`<span class="meta">${data.user_id.slice(0,8)} is ${data.is_typing ? 'typing...' : 'stopped typing'}</span>`, 'system');
+    } else if (data.type === 'error') {
+      log(`error [${data.code}]: ${data.detail}`, 'error');
+    } else {
+      log(`<span class="meta">${JSON.stringify(data)}</span>`, 'system');
+    }
+  };
+};
+
+$('btn-send').onclick = sendMessage;
+$('msg-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+
+function sendMessage() {
+  const body = $('msg-input').value.trim();
+  if (!body || !ws || !currentRoom) return;
+  ws.send(JSON.stringify({
+    type: 'send_message',
+    room_id: currentRoom,
+    client_msg_id: crypto.randomUUID(),
+    body,
+  }));
+  $('msg-input').value = '';
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+</script>
+
+</body>
+</html>

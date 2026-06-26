@@ -1,0 +1,127 @@
+version: "3.9"
+
+# Phase 3: full distributed setup — 2 chat server instances behind Nginx,
+# a 3-broker-equivalent single Kafka broker (KRaft mode, no Zookeeper
+# needed), and Postgres. This is what demonstrates the cross-server
+# fanout: connect to server-1 and server-2 in two different browser tabs
+# (Nginx will likely route them to different upstream instances under
+# round-robin), send a message from one, and watch it arrive on the
+# other via Kafka — not via any direct connection between the two
+# instances.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: pulsechat-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: chatuser
+      POSTGRES_PASSWORD: chatpass
+      POSTGRES_DB: chatdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pulsechat_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chatuser -d chatdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: bitnami/kafka:3.7
+    container_name: pulsechat-kafka
+    restart: unless-stopped
+    environment:
+      # KRaft mode: Kafka runs without Zookeeper (simpler local setup,
+      # also reflects where Kafka deployments are heading).
+      KAFKA_CFG_NODE_ID: 0
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "9092:9092"
+    volumes:
+      - pulsechat_kafka_data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  chat-server-1:
+    build:
+      context: ../server
+      dockerfile: ../docker/Dockerfile.server
+    container_name: pulsechat-server-1
+    restart: unless-stopped
+    environment:
+      INSTANCE_ID: server-1
+      DATABASE_URL: postgresql+asyncpg://chatuser:chatpass@postgres:5432/chatdb
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+
+  chat-server-2:
+    build:
+      context: ../server
+      dockerfile: ../docker/Dockerfile.server
+    container_name: pulsechat-server-2
+    restart: unless-stopped
+    environment:
+      INSTANCE_ID: server-2
+      DATABASE_URL: postgresql+asyncpg://chatuser:chatpass@postgres:5432/chatdb
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8002:8000"
+
+  nginx:
+    image: nginx:alpine
+    container_name: pulsechat-nginx
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      - chat-server-1
+      - chat-server-2
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: pulsechat-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: pulsechat-grafana
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  pulsechat_pgdata:
+  pulsechat_kafka_data:
